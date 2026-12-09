@@ -39,7 +39,7 @@
       <img alt="GitHub Forks" src="https://shieldcn.dev/github/forks/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=light">
     </picture>
   </a>
-  <a href="https://discord.gg/HrUrzXAxPV">
+  <a href="https://discord.gg/prismshade">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/discord/members/HrUrzXAxPV.svg?variant=secondary&size=sm&mode=dark">
       <img alt="Discord Members" src="https://shieldcn.dev/discord/members/HrUrzXAxPV.svg?variant=secondary&size=sm&mode=light">
@@ -132,4 +132,4 @@ PrismShade: Linux builds on x86_64 and aarch64. On x86_64, `scripts/arm64-smoke.
 
 All original VKIntox and PrismShade: Linux code/modifications are licensed under [**GPL-3.0-or-later**](LICENSE). Code inherited from [vkBasalt](https://github.com/DadSchoorse/vkBasalt), [vkBasalt_overlay](https://github.com/Boux/vkBasalt_overlay) and [vkDaedalus](https://github.com/Daaboulex/vkDaedalus) are licensed under [**the Zlib license**](LICENSE-zlib). Modified versions of inherited code fall under GPL-3.0-or-later. Submodules may have their own separate licenses and/or terms.
 
-<p align="center">made with ♡ by <a href="https://github.com/buwryme">buwryme</a>. join the <a href="https://discord.gg/HrUrzXAxPV">discord server!</a></p>
+<p align="center">made with ♡ by <a href="https://github.com/buwryme">buwryme</a>. join the <a href="https://discord.gg/prismshade">discord server!</a></p>
