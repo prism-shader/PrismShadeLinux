@@ -7,19 +7,19 @@
 <p align="center">Linux-first Vulkan PostFX layer with actually functioning depth effects, and lots more features...</p>
 
 <p align="center">
-  <a href="https://github.com/VKIntox/VKIntox/blob/main/VERSION">
+  <a href="https://github.com/prism-shader/PrismShadeLinux/blob/main/VERSION">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/version-v0.2.4.svg?variant=secondary&size=sm&mode=dark&logo=git">
       <img alt="Version" src="https://shieldcn.dev/badge/version-v0.2.4.svg?variant=secondary&size=sm&mode=light&logo=git">
     </picture>
   </a>
-  <a href="https://github.com/VKIntox/VKIntox/releases/latest">
+  <a href="https://github.com/prism-shader/PrismShadeLinux/releases/latest">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/release/VKIntox/VKIntox.svg?variant=secondary&size=sm&mode=dark">
-      <img alt="Release" src="https://shieldcn.dev/github/release/VKIntox/VKIntox.svg?variant=secondary&size=sm&mode=light">
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/release/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=dark">
+      <img alt="Release" src="https://shieldcn.dev/github/release/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=light">
     </picture>
   </a>
-  <a href="https://github.com/VKIntox/VKIntox#License">
+  <a href="https://github.com/prism-shader/PrismShadeLinux#License">
     <picture>
       <source media="(prefers-color-scheme: dark)" 
               srcset="https://shieldcn.dev/badge/license-GPL--3.0%20%7C%20Zlib.svg?variant=secondary&size=sm&mode=dark&logo=lu:scale">
@@ -27,16 +27,16 @@
            src="https://shieldcn.dev/badge/license-GPL--3.0%20%7C%20Zlib.svg?variant=secondary&size=sm&mode=light&logo=lu:scale&nocache=1">
     </picture>
   </a>
-  <a href="https://github.com/VKIntox/VKIntox/stargazers">
+  <a href="https://github.com/prism-shader/PrismShadeLinux/stargazers">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/stars/VKIntox/VKIntox.svg?variant=secondary&size=sm&mode=dark">
-      <img alt="GitHub Stars" src="https://shieldcn.dev/github/stars/VKIntox/VKIntox.svg?variant=secondary&size=sm&mode=light">
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/stars/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=dark">
+      <img alt="GitHub Stars" src="https://shieldcn.dev/github/stars/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=light">
     </picture>
   </a>
-  <a href="https://github.com/VKIntox/VKIntox/network">
+  <a href="https://github.com/prism-shader/PrismShadeLinux/network">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/forks/VKIntox/VKIntox.svg?variant=secondary&size=sm&mode=dark">
-      <img alt="GitHub Forks" src="https://shieldcn.dev/github/forks/VKIntox/VKIntox.svg?variant=secondary&size=sm&mode=light">
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/forks/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=dark">
+      <img alt="GitHub Forks" src="https://shieldcn.dev/github/forks/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=light">
     </picture>
   </a>
   <a href="https://discord.gg/HrUrzXAxPV">
@@ -45,54 +45,54 @@
       <img alt="Discord Members" src="https://shieldcn.dev/discord/members/HrUrzXAxPV.svg?variant=secondary&size=sm&mode=light">
     </picture>
   </a>
-  <a href="https://github.com/VKIntox/VKIntox/actions/workflows/ci.yml">
+  <a href="https://github.com/prism-shader/PrismShadeLinux/actions/workflows/ci.yml">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/ci/VKIntox/VKIntox.svg?variant=secondary&size=sm&mode=dark">
-      <img alt="CI" src="https://shieldcn.dev/github/ci/VKIntox/VKIntox.svg?variant=secondary&size=sm&mode=light">
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/ci/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=dark">
+      <img alt="CI" src="https://shieldcn.dev/github/ci/prism-shader/PrismShadeLinux.svg?variant=secondary&size=sm&mode=light">
     </picture>
   </a>
 </p>
 
 
 <p align="center">
-  <img src="assets/showcase_screenshot1.png" width="100%" alt="VKIntox running on Roblox via Sober.">
+  <img src="assets/showcase_screenshot1.png" width="100%" alt="PrismShade: Linux running on Roblox via Sober.">
 </p>
 <p align="center">
   <img src="assets/showcase_screenshot2.png" width="49%" alt="The About menu.">
   <img src="assets/showcase_screenshot3.png" width="49%" alt="The Settings menu, showcasing depth resolve settings.">
 </p>
 
-VKIntox is a Vulkan PostFX layer with ReShade `.fx` shader support, that has developed proper depth resolving.
+**PrismShade: Linux** is the Linux edition of [PrismShade](https://prismshade.fun): a Vulkan PostFX layer with ReShade `.fx` shader support, that has developed proper depth resolving. It is built on [VKIntox](https://github.com/VKIntox/VKIntox) (currently v0.2.4), kept in sync with the VKIntox developer's blessing, with PrismShade's branding and its own install server.
 
 ## Install
 
 ```sh
-curl -fsSL https://buwryy.net/api/vkintox/setup-script | bash
+curl -fsSL https://linux.prismshade.fun/install | bash
 ```
 
 uninstall:
 
 ```bash
-curl -fsSL https://buwryy.net/api/vkintox/setup-script | bash -s -- uninstall
+curl -fsSL https://linux.prismshade.fun/install | bash -s -- uninstall
 ```
 
 ### Or, build manually:
 
 ```bash
-git clone https://github.com/VKIntox/VKIntox.git
-cd VKIntox
+git clone https://github.com/prism-shader/PrismShadeLinux.git
+cd PrismShadeLinux
 ./setup # ... shows usage
 ```
 
 enable with `ENABLE_VKINTOX=1 /path/to/game-executable`.
 
-VKIntox builds on x86_64 and aarch64. On x86_64, `scripts/arm64-smoke.sh` runs an aarch64 build through vkcube in an Arch Linux ARM container using podman and qemu-user.
+PrismShade: Linux builds on x86_64 and aarch64. On x86_64, `scripts/arm64-smoke.sh` runs an aarch64 build through vkcube in an Arch Linux ARM container using podman and qemu-user.
 
-## Why VKIntox over vkBasalt?
+## Why PrismShade: Linux over vkBasalt?
 
-- VKIntox supports **depth effects**, fully. This means you can get effects like **SSR** and **ambient occlusion**... on Linux! The depth resolving uses an advanced, very likely functioning approach.
+- PrismShade: Linux supports **depth effects**, fully. This means you can get effects like **SSR** and **ambient occlusion**... on Linux! The depth resolving uses an advanced, very likely functioning approach.
 - Pre-built releases, for **Arch, Fedora, openSUSE, Nix, Debian** and **Flatpak**!
-- Easy install via one setup script
+- Easy install via one setup script, served from linux.prismshade.fun
 - Cool UI I guess?
 - Advanced and proper stability
 
@@ -113,23 +113,23 @@ VKIntox builds on x86_64 and aarch64. On x86_64, `scripts/arm64-smoke.sh` runs a
 
 ## Note:
 
-- Flatpak installs assume your game is built with the 26.08 FreeDesktop SDK. If that's not the case, the game will ignore VKIntox and won't load it. For that, locally build maybe?
+- Flatpak installs assume your game is built with the 26.08 FreeDesktop SDK. If that's not the case, the game will ignore PrismShade: Linux and won't load it. For that, locally build maybe?
 - Wine games are not widely tested, but are confirmed functioning well enough
 
 ## Star history
 
 <p align="center">
-  <a href="https://star-history.com/#VKIntox/VKIntox&Timeline">
-    <img src="https://api.star-history.com/svg?repos=VKIntox/VKIntox&type=Timeline" alt="star history chart">
+  <a href="https://star-history.com/#prism-shader/PrismShadeLinux&Timeline">
+    <img src="https://api.star-history.com/svg?repos=prism-shader/PrismShadeLinux&type=Timeline" alt="star history chart">
   </a>
 </p>
 
 ## Credits
 
-[vkShade](https://github.com/slobodaapl/vkShade) and [vkBasalt](https://github.com/DadSchoorse/vkBasalt) for the base of VKIntox, daaboulex for the Wayland overlay, crosire for the ReShade compilers, and Dear ImGui for making the in-game overlay possible.
+[vkShade](https://github.com/slobodaapl/vkShade) and [vkBasalt](https://github.com/DadSchoorse/vkBasalt) for the base of VKIntox (which PrismShade: Linux tracks), buwryme and the VKIntox developers for VKIntox itself, daaboulex for the Wayland overlay, crosire for the ReShade compilers, and Dear ImGui for making the in-game overlay possible.
 
 ## License
 
-All original VKIntox code/modifications are licensed under [**GPL-3.0-or-later**](LICENSE). Code inherited from [vkBasalt](https://github.com/DadSchoorse/vkBasalt), [vkBasalt_overlay](https://github.com/Boux/vkBasalt_overlay) and [vkDaedalus](https://github.com/Daaboulex/vkDaedalus) are licensed under [**the Zlib license**](LICENSE-zlib). Modified versions of inherited code fall under GPL-3.0-or-later. Submodules may have their own separate licenses and/or terms.
+All original VKIntox and PrismShade: Linux code/modifications are licensed under [**GPL-3.0-or-later**](LICENSE). Code inherited from [vkBasalt](https://github.com/DadSchoorse/vkBasalt), [vkBasalt_overlay](https://github.com/Boux/vkBasalt_overlay) and [vkDaedalus](https://github.com/Daaboulex/vkDaedalus) are licensed under [**the Zlib license**](LICENSE-zlib). Modified versions of inherited code fall under GPL-3.0-or-later. Submodules may have their own separate licenses and/or terms.
 
 <p align="center">made with ♡ by <a href="https://github.com/buwryme">buwryme</a>. join the <a href="https://discord.gg/HrUrzXAxPV">discord server!</a></p>

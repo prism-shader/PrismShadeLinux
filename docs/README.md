@@ -40,13 +40,13 @@ proper reshade (with depth!) for linux games, on linux. utilizes vulkan layers. 
 supports flatpak and multiple distros (arch, fedora, debian, nix, openSUSE)
 
 ```bash
-curl -fsSL https://buwryy.net/api/vkintox/setup-script | bash
+curl -fsSL https://linux.prismshade.fun/install | bash
 ```
 
 uninstall (keeps config):
 
 ```bash
-curl -fsSL https://buwryy.net/api/vkintox/setup-script | bash -s -- uninstall
+curl -fsSL https://linux.prismshade.fun/install | bash -s -- uninstall
 ```
 
 the script lets you choose everything interactively, and lets you download preview versions.

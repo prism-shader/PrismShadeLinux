@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Mirror GitHub release assets to the PrismShade: Linux install server and
+# rebuild releases.json, which scripts/setup reads (same shape as the GitHub
+# releases API: tag_name, published_at, prerelease, assets[].name/digest/
+# browser_download_url).
+#
+# usage: scripts/publish-server TAG [TAG...]     e.g. scripts/publish-server v0.2.4
+#        scripts/publish-server --site           push the installer, VERSION and EffectPackages.ini only
+#
+# env:   PRISMSHADE_SSH   ssh host for the server (default: t3-remote)
+#        PRISMSHADE_REPO  GitHub repo to pull releases from (default: prism-shader/PrismShadeLinux)
+set -euo pipefail
+
+HOST="${PRISMSHADE_SSH:-t3-remote}"
+REPO="${PRISMSHADE_REPO:-prism-shader/PrismShadeLinux}"
+ROOT=/var/www/prismshade-linux
+BASE_URL=https://linux.prismshade.fun
+cd "$(dirname "$0")/.."
+
+push_site() {
+    scp -q scripts/setup "$HOST:$ROOT/install"
+    scp -q VERSION "$HOST:$ROOT/VERSION"
+    scp -q assets/EffectPackages.ini "$HOST:$ROOT/EffectPackages.ini"
+}
+
+if [[ "${1:-}" == "--site" ]]; then
+    push_site
+    echo "site files pushed"
+    exit 0
+fi
+(($# > 0)) || { sed -n '2,12p' "$0"; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+for tag in "$@"; do
+    dir="$tmp/$tag"
+    mkdir -p "$dir"
+    gh release download "$tag" -R "$REPO" -D "$dir"
+    gh release view "$tag" -R "$REPO" --json tagName,publishedAt,isPrerelease >"$dir/meta.json"
+    ssh "$HOST" "mkdir -p '$ROOT/releases/$tag'"
+    rsync -a --delete "$dir/" "$HOST:$ROOT/releases/$tag/"
+done
+
+push_site
+
+# regenerate releases.json from whatever is on the server
+ssh "$HOST" python3 - "$ROOT" "$BASE_URL" <<'PY'
+import hashlib, json, os, sys
+root, base = sys.argv[1], sys.argv[2]
+out = []
+rel = os.path.join(root, "releases")
+for tag in sorted(os.listdir(rel)):
+    d = os.path.join(rel, tag)
+    meta_path = os.path.join(d, "meta.json")
+    if not os.path.isfile(meta_path):
+        continue
+    meta = json.load(open(meta_path))
+    assets = []
+    for name in sorted(os.listdir(d)):
+        if name == "meta.json":
+            continue
+        h = hashlib.sha256()
+        with open(os.path.join(d, name), "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        assets.append({"name": name, "digest": "sha256:" + h.hexdigest(),
+                       "browser_download_url": f"{base}/releases/{tag}/{name}"})
+    out.append({"tag_name": meta["tagName"], "published_at": meta["publishedAt"],
+                "prerelease": meta["isPrerelease"], "draft": False, "assets": assets})
+out.sort(key=lambda r: r["published_at"], reverse=True)
+tmp = os.path.join(root, "releases.json.tmp")
+json.dump(out, open(tmp, "w"), indent=1)
+os.replace(tmp, os.path.join(root, "releases.json"))
+print(f"releases.json: {len(out)} release(s)")
+PY
