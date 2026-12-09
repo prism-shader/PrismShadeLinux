@@ -126,6 +126,16 @@ namespace VKIntox
         }
 
         std::lock_guard<std::mutex> lock(keyboardMutex);
+        if (!xkbCtx)
+        {
+            // A foreign toolkit can deliver a keymap after the game's input has
+            // been cleaned up. There is no context to compile it with, and
+            // xkbcommon dereferences it unconditionally.
+            munmap(mapStr, size);
+            if (ownsFd)
+                close(fd);
+            return;
+        }
         if (xkbState)
         {
             xkb_state_unref(xkbState);
@@ -379,6 +389,30 @@ namespace VKIntox
         }
 
         // Check if any currently-held key maps to this keysym
+        if (!xkbKeymap)
+            return false;
+
+        for (uint32_t keycode : pressedKeys)
+        {
+            uint32_t xkbKeycode = keycode + 8;
+            xkb_keysym_t sym = xkb_state_key_get_one_sym(xkbState, xkbKeycode);
+            if ((uint32_t)sym == ks)
+                return true;
+        }
+        return false;
+    }
+
+    // Held-state query without the edge tracking: isKeyPressedWayland consumes
+    // accumulated press events, which would starve the hotkey poll, so this
+    // only reads what is currently down.
+    bool isKeyHeldWayland(uint32_t ks)
+    {
+        if (!initWaylandKeyboard())
+            return false;
+
+        dispatchWaylandInputEvents();
+
+        std::lock_guard<std::mutex> lock(keyboardMutex);
         if (!xkbKeymap)
             return false;
 

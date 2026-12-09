@@ -10,6 +10,7 @@
 #include "config/settings_manager.hh"
 #include "layer/internal.hh"
 #include "render/device/logical_device.hh"
+#include "render/device/vk_handle.hh"
 #include "render/resources/buffer.hh"
 #include "render/resources/image.hh"
 #include "util/async_writer.hh"
@@ -112,7 +113,7 @@ namespace VKIntox
 
         // grayscale 16-bit, deflate in stored blocks so no zlib is needed to
         // write it. bigger file, still a plain PNG to every reader.
-        std::string encodeDepthPng(const std::vector<uint16_t>& depth, uint32_t width, uint32_t height,
+        [[maybe_unused]] std::string encodeDepthPng(const std::vector<uint16_t>& depth, uint32_t width, uint32_t height,
                                    const std::string& metaText)
         {
             std::string raw;
@@ -227,7 +228,7 @@ namespace VKIntox
 
         // depth as ReShade sees it: a 0..1 float channel. D24 keeps its range
         // scaled down, D16 maps one-to-one, float clamped.
-        void convertTexels(const uint8_t* src, size_t rowPitch, uint32_t width, uint32_t height,
+        [[maybe_unused]] void convertTexels(const uint8_t* src, size_t rowPitch, uint32_t width, uint32_t height,
                            VkFormat format, std::vector<uint16_t>& out)
         {
             out.assign(size_t(width) * height, 0);
@@ -605,7 +606,7 @@ namespace VKIntox
             si.pCommandBuffers = &cb;
 
             constexpr uint64_t kReadbackTimeoutNs = 2ull * 1000ull * 1000ull * 1000ull;
-            const VkResult submitted = logicalDevice->vkd.QueueSubmit(queue, 1, &si, fence);
+            const VkResult submitted = submitToQueue(logicalDevice, queue, 1, &si, fence);
             const VkResult waited = submitted == VK_SUCCESS
                 ? logicalDevice->vkd.WaitForFences(logicalDevice->device, 1, &fence, VK_TRUE, kReadbackTimeoutNs)
                 : submitted;

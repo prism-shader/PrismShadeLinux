@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <sstream>
 #include <dlfcn.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <signal.h>
 #include <setjmp.h>
@@ -30,6 +31,7 @@
 
 #include "util/util.hh"
 #include "input/common/keyboard_input.hh"
+#include "input/common/mouse_input.hh"
 #include "input/wayland/keyboard_input_wayland.hh"
 #include "input/wayland/mouse_input_wayland.hh"
 #include "input/wayland/wayland_input_common.hh"
@@ -39,6 +41,7 @@
 #include "render/device/logical_device.hh"
 #include "render/device/vk_handle.hh"
 #include "render/swapchain/logical_swapchain.hh"
+#include "render/swapchain/swapchain_usage.hh"
 #include "layer/pass_log.hh"
 #include "layer/hud_protection.hh"
 
@@ -87,6 +90,8 @@ namespace VKIntox
         bool g_depthCaptureLatchedValid = false;
     }
 
+    static bool processIsPassthrough();
+
     // reads the persisted setting once
     void latchDepthCaptureSetting()
     {
@@ -97,6 +102,8 @@ namespace VKIntox
     // what the hooks ask instead of the live setting; see the latch above
     bool depthCaptureActive()
     {
+        if (processIsPassthrough())
+            return false;
         if (!g_depthCaptureLatchedValid)
             latchDepthCaptureSetting();
         return g_depthCaptureLatched;
@@ -112,6 +119,10 @@ namespace VKIntox
     std::unordered_map<void*, InstanceDispatch>                           instanceDispatchMap;
     std::unordered_map<void*, VkInstance>                                 instanceMap;
     std::unordered_map<void*, uint32_t>                                   instanceVersionMap;
+    // Physical devices can be shared by instances through the loader; remember
+    // which instance enumerated the handle so vkCreateDevice picks the right
+    // dispatch table and primary/secondary decision.
+    std::unordered_map<void*, void*>                                      physicalDeviceInstanceKey;
     std::unordered_map<void*, std::shared_ptr<LogicalDevice>>             deviceMap;
     std::unordered_map<VkSwapchainKHR, std::shared_ptr<LogicalSwapchain>> swapchainMap;
 
@@ -138,7 +149,6 @@ namespace VKIntox
     // Cache: VkRenderPass → depth attachment's finalLayout.
     // Populated at CreateRenderPass time. Used by v3 deferred copy to
     // determine the correct source image layout for the copy barrier.
-    static std::unordered_map<VkRenderPass, VkImageLayout> renderPassDepthFinalLayouts;
 
     std::mutex globalLock;
     using scoped_lock = std::lock_guard<std::mutex>;
@@ -222,6 +232,64 @@ namespace VKIntox
         if (s == "0" || s == "false" || s == "no" || s == "off")
             return false;
         return defaultValue;
+    }
+
+    static std::string currentProcessName()
+    {
+        char buf[4096];
+        const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (len <= 0)
+            return {};
+        buf[len] = '\0';
+        const std::string path(buf);
+        const size_t slash = path.rfind('/');
+        return slash == std::string::npos ? path : path.substr(slash + 1);
+    }
+
+    // Embedded webviews run their renderer in helper processes. VKIntox has no
+    // game surface there, so effects, overlay and input would either do nothing
+    // or fight the host. Stay out of those processes by default; a user can
+    // extend the list with VKINTOX_SKIP_PROCESSES or force the layer back in
+    // with VKINTOX_DISABLE_HELPER_SKIP=1.
+    static bool processIsPassthrough()
+    {
+        static const bool passthrough = []() {
+            if (const char* disable = std::getenv("VKINTOX_DISABLE_HELPER_SKIP");
+                disable != nullptr && parseBoolEnvValue(disable, false))
+                return false;
+
+            const std::string process = currentProcessName();
+            if (process.empty())
+                return false;
+
+            static constexpr const char* helpers[] = {
+                "WebKitWebProcess",
+                "WebKitNetworkProcess",
+                "WebKitGPUProcess",
+                "WebKitWebDriver",
+            };
+            for (const char* helper : helpers)
+                if (process == helper)
+                    return true;
+
+            if (const char* extra = std::getenv("VKINTOX_SKIP_PROCESSES"); extra != nullptr)
+            {
+                std::string list(extra);
+                size_t start = 0;
+                while (start <= list.size())
+                {
+                    const size_t end = list.find_first_of(":,", start);
+                    std::string name = list.substr(start, end == std::string::npos ? std::string::npos : end - start);
+                    if (!name.empty() && process == name)
+                        return true;
+                    if (end == std::string::npos)
+                        break;
+                    start = end + 1;
+                }
+            }
+            return false;
+        }();
+        return passthrough;
     }
 
     static bool getMutableSwapchainEnvOverride(bool& hasOverride, bool defaultValue)
@@ -455,7 +523,7 @@ namespace VKIntox
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &commandBuffer;
-        vr = logicalDevice->vkd.QueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
+        vr = submitToQueue(logicalDevice, queue, 1, &submitInfo, VK_NULL_HANDLE);
         ASSERT_VULKAN(vr);
         logicalDevice->vkd.QueueWaitIdle(queue);
 
@@ -651,9 +719,22 @@ namespace VKIntox
     static struct sigaction previousCrashActions[NSIG] = {};
     static volatile sig_atomic_t previousCrashActionConsumed[NSIG] = {};
 
+    static void writeSignalBytes(const void* data, size_t size)
+    {
+        const char* bytes = static_cast<const char*>(data);
+        while (size > 0)
+        {
+            const ssize_t written = write(2, bytes, size);
+            if (written <= 0)
+                return;
+            bytes += written;
+            size -= static_cast<size_t>(written);
+        }
+    }
+
     static void writeSignalText(const char* text)
     {
-        (void)write(2, text, strlen(text));
+        writeSignalBytes(text, strlen(text));
     }
 
     static void writeSignalHex(uintptr_t value)
@@ -664,7 +745,7 @@ namespace VKIntox
         buffer[1] = 'x';
         for (size_t i = 0; i < sizeof(uintptr_t) * 2; ++i)
             buffer[2 + i] = digits[(value >> ((sizeof(uintptr_t) * 2 - 1 - i) * 4)) & 0xf];
-        (void)write(2, buffer, sizeof(buffer));
+        writeSignalBytes(buffer, sizeof(buffer));
     }
 
     static void crashSignalHandler(int sig, siginfo_t* info, void* context)
@@ -712,7 +793,7 @@ namespace VKIntox
         void* frames[32];
         int count = backtrace(frames, 32);
         backtrace_symbols_fd(frames, count, 2);
-        (void)write(2, "\n", 1);
+        writeSignalBytes("\n", 1);
         // Restore default handler and re-raise so the process dies cleanly
         // (and produces a core dump if the user has cores enabled).
         struct sigaction sa = {};
@@ -753,7 +834,7 @@ namespace VKIntox
             // queued has to go now. The queue may never be flushed again on this
             // path, and leaving driver objects alive after a device-lost is both a
             // leak and, on some drivers, a fault of its own.
-            DeferredDestroyQueue::instance().flush();
+            DeferredDestroyQueue::instance().flush(logicalDevice);
 
             if (reason.find("Device lost") != std::string::npos
                 || reason.find("device lost") != std::string::npos
@@ -776,6 +857,18 @@ namespace VKIntox
 
     // Detected game info (set once at init, used by overlay for profiles)
     static std::string detectedGameName;
+
+    // Rosemary/Roseline and Sober recreate their whole drawable ring on
+    // SUBOPTIMAL, and that rebuild is what starves next_drawable. SUBOPTIMAL is
+    // advisory: keep presenting the still-valid swapchain and let a real
+    // OUT_OF_DATE drive the recreate.
+    static bool isTranslationLayerHost()
+    {
+        return detectedGameName == "rosemary" || detectedGameName == "Rosemary"
+            || detectedGameName == "Roseline" || detectedGameName == "roseline"
+            || detectedGameName == "sober" || detectedGameName == "Sober";
+    }
+
     static std::string activeProfileName;
     static std::string activeProfilePath;
     static std::string activeShaderProfilePath;
@@ -1004,6 +1097,12 @@ namespace VKIntox
     {
         std::call_once(initConfigsOnceFlag, []()
         {
+            if (processIsPassthrough())
+            {
+                Logger::info("helper process: VKIntox is passing through");
+                return;
+            }
+
             // debug runs get a backtrace even if no ReShade shader is compiled
             if (Logger::logLevel() <= LogLevel::Debug)
                 installCrashHandlers();
@@ -1423,7 +1522,9 @@ namespace VKIntox
                 try
                 {
                     auto reshadeEffect = std::make_shared<ReshadeEffect>(
-                        logicalDevice, logicalSwapchain->format, logicalSwapchain->imageExtent,
+                        logicalDevice, logicalSwapchain->format,
+                        logicalSwapchain->swapchainCreateInfo.imageColorSpace,
+                        logicalSwapchain->imageExtent,
                         firstImages, secondImages, &effectRegistry, effectName, effectPath, customDefs,
                         effectRegistry.effectUniformsBaked(effectName));
                     logicalSwapchain->effects.push_back(reshadeEffect);
@@ -1539,7 +1640,7 @@ namespace VKIntox
             // only flush once the idle completed; a stuck queue means the
             // releases have to wait for a later safe point, never run now
             if (waitQueueIdleBounded(logicalDevice, "effect reload flush"))
-                DeferredDestroyQueue::instance().flush();
+                DeferredDestroyQueue::instance().flush(logicalDevice);
         }
     }
     void updateArmedUniformSwaps(LogicalDevice* logicalDevice, ImGuiOverlay* overlay)
@@ -1664,6 +1765,7 @@ namespace VKIntox
                     auto rebuilt = std::make_shared<ReshadeEffect>(
                         logicalDevice,
                         swap->format,
+                        swap->swapchainCreateInfo.imageColorSpace,
                         swap->imageExtent,
                         reshade->chainInputImages(),
                         reshade->chainOutputImages(),
@@ -1712,7 +1814,7 @@ namespace VKIntox
 
         if (rebuiltSomething)
             if (waitQueueIdleBounded(logicalDevice, "uniform swap release", 50))
-                DeferredDestroyQueue::instance().flush();
+                DeferredDestroyQueue::instance().flush(logicalDevice);
     }
 
     // Build and update overlay state for rendering
@@ -1789,7 +1891,7 @@ namespace VKIntox
         VkFence overlayFence = logicalDevice->imguiOverlay->getCommandBufferFence(index);
         recordSubmittedBatch(logicalDevice, "overlay", index,
                              swapchain->semaphores[index], swapchain->overlaySemaphores[index], overlayFence);
-        VkResult vr = logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &overlaySubmit, overlayFence);
+        VkResult vr = submitToQueue(logicalDevice, logicalDevice->queue, 1, &overlaySubmit, overlayFence);
         if (vr == VK_SUCCESS)
             outSemaphore = swapchain->overlaySemaphores[index];
 
@@ -1898,6 +2000,28 @@ namespace VKIntox
         instanceVersionMap.erase(GetKey(instance));
     }
 
+    VKAPI_ATTR VkResult VKAPI_CALL VKIntox_EnumeratePhysicalDevices(VkInstance instance,
+                                                                    uint32_t* pPhysicalDeviceCount,
+                                                                    VkPhysicalDevice* pPhysicalDevices)
+    {
+        scoped_lock l(globalLock);
+
+        auto it = instanceDispatchMap.find(GetKey(instance));
+        if (it == instanceDispatchMap.end() || !it->second.EnumeratePhysicalDevices)
+            return VK_ERROR_INITIALIZATION_FAILED;
+
+        const VkResult result =
+            it->second.EnumeratePhysicalDevices(instance, pPhysicalDeviceCount, pPhysicalDevices);
+        if ((result == VK_SUCCESS || result == VK_INCOMPLETE)
+            && pPhysicalDevices != nullptr && pPhysicalDeviceCount != nullptr)
+        {
+            for (uint32_t i = 0; i < *pPhysicalDeviceCount; ++i)
+                if (pPhysicalDevices[i] != VK_NULL_HANDLE)
+                    physicalDeviceInstanceKey[GetKey(pPhysicalDevices[i])] = GetKey(instance);
+        }
+        return result;
+    }
+
     VkResult VKAPI_CALL VKIntox_CreateDevice(VkPhysicalDevice             physicalDevice,
                                               const VkDeviceCreateInfo*    pCreateInfo,
                                               const VkAllocationCallbacks* pAllocator,
@@ -1919,6 +2043,19 @@ namespace VKIntox
             // No loader instance create info
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+
+        void* instanceKey = GetKey(physicalDevice);
+        if (auto mapping = physicalDeviceInstanceKey.find(instanceKey);
+            mapping != physicalDeviceInstanceKey.end())
+            instanceKey = mapping->second;
+
+        auto instanceIt = instanceDispatchMap.find(instanceKey);
+        if (instanceIt == instanceDispatchMap.end())
+        {
+            Logger::err("vkCreateDevice: physical device has no tracked instance");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const InstanceDispatch instanceDispatch = instanceIt->second;
 
         PFN_vkGetInstanceProcAddr gipa = layerCreateInfo->u.pLayerInfo->pfnNextGetInstanceProcAddr;
         PFN_vkGetDeviceProcAddr   gdpa = layerCreateInfo->u.pLayerInfo->pfnNextGetDeviceProcAddr;
@@ -1973,7 +2110,7 @@ namespace VKIntox
         bool mutableRequested = getMutableSwapchainEnvOverride(hasMutableEnvOverride, true);
 
         VkPhysicalDeviceProperties deviceProps;
-        instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceProperties(physicalDevice, &deviceProps);
+        instanceDispatch.GetPhysicalDeviceProperties(physicalDevice, &deviceProps);
 
         VkDeviceCreateInfo       modifiedCreateInfo = *pCreateInfo;
         std::vector<const char*> enabledExtensionNames;
@@ -1992,7 +2129,7 @@ namespace VKIntox
         {
             Logger::info(std::string("Mutable swapchain device extension set via VKINTOX_ENABLE_MUTABLE_SWAPCHAIN=") + (mutableRequested ? "1" : "0"));
         }
-        if (deviceProps.apiVersion < VK_API_VERSION_1_2 || instanceVersionMap[GetKey(physicalDevice)] < VK_API_VERSION_1_2)
+        if (deviceProps.apiVersion < VK_API_VERSION_1_2 || instanceVersionMap[instanceKey] < VK_API_VERSION_1_2)
         {
             addUniqueCString(enabledExtensionNames, "VK_KHR_image_format_list");
         }
@@ -2048,11 +2185,11 @@ namespace VKIntox
         // then carried on with an invalid device handle and crashed inside
         // vkGetDeviceQueue.
         VkPhysicalDeviceFeatures supportedFeatures = {};
-        if (instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceFeatures2)
+        if (instanceDispatch.GetPhysicalDeviceFeatures2)
         {
             VkPhysicalDeviceFeatures2 features2 = {};
             features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-            instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceFeatures2(physicalDevice, &features2);
+            instanceDispatch.GetPhysicalDeviceFeatures2(physicalDevice, &features2);
             supportedFeatures = features2.features;
         }
 
@@ -2085,9 +2222,9 @@ namespace VKIntox
             VkPhysicalDeviceFeatures2 featureQuery = {};
             featureQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             featureQuery.pNext = &faultFeatureQuery;
-            if (instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceFeatures2)
+            if (instanceDispatch.GetPhysicalDeviceFeatures2)
             {
-                instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceFeatures2(physicalDevice, &featureQuery);
+                instanceDispatch.GetPhysicalDeviceFeatures2(physicalDevice, &featureQuery);
                 if (faultFeatureQuery.deviceFault == VK_TRUE)
                 {
                     faultFeatureEnable = {};
@@ -2131,10 +2268,10 @@ namespace VKIntox
             return ret;
 
         auto logicalDevice = std::make_shared<LogicalDevice>();
-        logicalDevice->vki                   = instanceDispatchMap[GetKey(physicalDevice)];
+        logicalDevice->vki                   = instanceDispatch;
         logicalDevice->device                = *pDevice;
         logicalDevice->physicalDevice        = physicalDevice;
-        logicalDevice->instance              = instanceMap[GetKey(physicalDevice)];
+        logicalDevice->instance              = instanceMap[instanceKey];
         logicalDevice->queue                 = VK_NULL_HANDLE;
         logicalDevice->queueFamilyIndex      = 0;
         logicalDevice->commandPool           = VK_NULL_HANDLE;
@@ -2165,9 +2302,9 @@ namespace VKIntox
             props2.pNext = &resolveProps;
             resolveProps.pNext = &pcieProps;
             pcieProps.pNext = &driverProps;
-            if (instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceProperties2)
+            if (instanceDispatch.GetPhysicalDeviceProperties2)
             {
-                instanceDispatchMap[GetKey(physicalDevice)].GetPhysicalDeviceProperties2(physicalDevice, &props2);
+                instanceDispatch.GetPhysicalDeviceProperties2(physicalDevice, &props2);
                 logicalDevice->supportedDepthResolveModes = resolveProps.supportedDepthResolveModes;
                 if (logicalDevice->supportedDepthResolveModes == 0)
                     logicalDevice->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
@@ -2264,8 +2401,13 @@ namespace VKIntox
             Logger::err("Did not find a graphics queue! VKIntox requires a graphics-capable queue.");
             // Still register the device so destruction works, but effects won't function
         }
+        // Compare the instance key, not the physical-device key. The loader can
+        // reuse a physical-device dispatch pointer across instances, which made
+        // a webview's device look primary and let it build an effect chain on
+        // top of the game.
         logicalDevice->primaryInstance = primaryInstanceDispatchKey == nullptr
-            || primaryInstanceDispatchKey == GetKey(physicalDevice);
+            || primaryInstanceDispatchKey == instanceKey;
+        logicalDevice->effectsEnabled = logicalDevice->primaryInstance && !processIsPassthrough();
         deviceMap[GetKey(*pDevice)] = logicalDevice;
         republishDeviceDirectoryLocked();
 
@@ -2280,12 +2422,6 @@ namespace VKIntox
         scoped_lock l(globalLock);
 
         VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkDestroyDevice"; });
-        // Last chance to release anything still queued: once the device below is
-        // destroyed, calling Vulkan against it is undefined behaviour, so the
-        // queue is drained while the handle is still valid. Swapchain destruction
-        // will normally have flushed already; this covers the paths that destroy
-        // the device without a swapchain teardown, such as a lost device.
-        DeferredDestroyQueue::instance().flush();
 
         auto devIt = deviceMap.find(GetKey(device));
         if (devIt == deviceMap.end() || !devIt->second)
@@ -2294,6 +2430,13 @@ namespace VKIntox
             return;
         }
         LogicalDevice* logicalDevice = devIt->second.get();
+
+        // Last chance to release anything still queued: once the device below is
+        // destroyed, calling Vulkan against it is undefined behaviour, so the
+        // queue is drained while the handle is still valid. Swapchain destruction
+        // will normally have flushed already; this covers the paths that destroy
+        // the device without a swapchain teardown, such as a lost device.
+        DeferredDestroyQueue::instance().flush(logicalDevice);
 
         // Destroy all swapchains belonging to this device first
         for (auto swapIt = swapchainMap.begin(); swapIt != swapchainMap.end(); )
@@ -2341,7 +2484,8 @@ namespace VKIntox
         // Clean up Wayland input resources only when the last tracked device of
         // the process is destroyed: a secondary device tearing down (an
         // embedded page closing) must not kill the input the game still uses.
-        if (deviceMap.empty())
+        // The current device is still in the map at this point.
+        if (deviceMap.size() <= 1)
         {
             cleanupWaylandKeyboard();
             cleanupWaylandMouse();
@@ -2355,7 +2499,7 @@ namespace VKIntox
 
         // second drain: imguiOverlay.reset() queues the overlay's handles just before
         // the device dies, and there's no later flush to pick them up.
-        DeferredDestroyQueue::instance().flush();
+        DeferredDestroyQueue::instance().flush(logicalDevice);
 
         if (logicalDevice->pipelineCache != VK_NULL_HANDLE)
         {
@@ -2364,6 +2508,10 @@ namespace VKIntox
         }
 
         logicalDevice->vkd.DestroyDevice(device, pAllocator);
+
+        // Anything still queued points at handles of a dead device; running it
+        // would call into the driver with stale objects. Leak it instead.
+        DeferredDestroyQueue::instance().discard(logicalDevice);
 
         depthRetryStates.erase(logicalDevice);
         {
@@ -2399,11 +2547,12 @@ namespace VKIntox
             return VK_ERROR_DEVICE_LOST;
         LogicalDevice* logicalDevice = devIt->second.get();
 
-        if (!logicalDevice->primaryInstance)
+        const SwapchainUsagePlan usagePlan = planSwapchainUsage(*pCreateInfo);
+        if (!logicalDevice->primaryInstance || usagePlan.passthrough || processIsPassthrough())
         {
             VkSwapchainCreateInfoKHR forwardCreateInfo = *pCreateInfo;
             VkResult result = logicalDevice->vkd.CreateSwapchainKHR(device, &forwardCreateInfo, pAllocator, swapchain);
-            if (result != VK_SUCCESS || swapchain == nullptr)
+            if (result != VK_SUCCESS || swapchain == nullptr || *swapchain == VK_NULL_HANDLE)
                 return result;
 
             auto logicalSwapchain = std::make_shared<LogicalSwapchain>();
@@ -2411,14 +2560,20 @@ namespace VKIntox
             logicalSwapchain->swapchainCreateInfo = forwardCreateInfo;
             logicalSwapchain->passthrough         = true;
             logicalSwapchain->format              = forwardCreateInfo.imageFormat;
+            logicalSwapchain->imageExtent         = forwardCreateInfo.imageExtent;
             logicalSwapchain->imageCount          = 0;
             logicalSwapchain->useMutableFormat    = false;
-            swapchainMap[(VkSwapchainKHR)(uintptr_t)*swapchain] = logicalSwapchain;
-            Logger::info("swapchain of a secondary-instance device: served real images, presents pass through");
+            swapchainMap[*swapchain] = logicalSwapchain;
+
+            if (!logicalDevice->primaryInstance)
+                Logger::info("swapchain of a secondary-instance device: served real images, presents pass through");
+            else
+                Logger::info("swapchain uses protected/shared/extended usage: serving real images, presents pass through");
             return result;
         }
 
         VkSwapchainCreateInfoKHR modifiedCreateInfo = *pCreateInfo;
+        modifiedCreateInfo.imageUsage = usagePlan.imageUsage;
 
         VkFormat format = modifiedCreateInfo.imageFormat;
 
@@ -2931,13 +3086,14 @@ namespace VKIntox
         const int method = settingsManager.getDepthCaptureMethod();
         if (!logicalDevice || method < 1 || method > 2
             || !depthCaptureActive()
+            || !logicalDevice->effectsEnabled
             || logicalDevice->depthTransitionHold
             || logicalDevice->softDisabled.load(std::memory_order_acquire)
             || submitCount == 0 || !pSubmits)
         {
             if (logicalDevice)
             {
-                VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+                VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
                 reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough)", passthroughResult);
                 if (passthroughResult == VK_ERROR_DEVICE_LOST)
                     panicLayer(logicalDevice, "Vulkan device lost during QueueSubmit passthrough");
@@ -2953,7 +3109,7 @@ namespace VKIntox
         VkImageLayout sourceLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (!logicalDevice->depthCopy.consume(captureDepth, sourceLayout))
         {
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during QueueSubmit passthrough");
@@ -2963,7 +3119,7 @@ namespace VKIntox
             && settingsManager.getDepthCaptureMethod() >= 1
             && settingsManager.getDepthResolveMode() == 1)
         {
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(sample-zero msaa passthrough)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during sample-zero msaa passthrough");
@@ -2980,7 +3136,7 @@ namespace VKIntox
         if (!depthValid)
         {
             Logger::debug("QueueSubmit v3: skipping invalid/stale depth state");
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough-invalid-depth)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during invalid-depth passthrough");
@@ -3007,7 +3163,7 @@ namespace VKIntox
 
         if (storageImage == VK_NULL_HANDLE)
         {
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough-no-depth-storage)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during no-depth-storage passthrough");
@@ -3220,21 +3376,21 @@ namespace VKIntox
             // app submits go through untouched, fence included. the copy rides
             // its own submit so an app-side fence wait can never be starved,
             // and its barriers still order it after the frame's depth writes.
-            submitResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            submitResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             if (submitResult == VK_SUCCESS)
             {
                 VkSubmitInfo copySubmitInfo = {};
                 copySubmitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 copySubmitInfo.commandBufferCount = 1;
                 copySubmitInfo.pCommandBuffers = &copyCB;
-                submitResult = logicalDevice->vkd.QueueSubmit(queue, 1, &copySubmitInfo, slotFence);
+                submitResult = submitToQueue(logicalDevice, queue, 1, &copySubmitInfo, slotFence);
 
             }
         });
 
         if (ringBusy)
         {
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough-ring-busy)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during QueueSubmit passthrough");
@@ -3250,7 +3406,7 @@ namespace VKIntox
                 return slotFenceError;
             }
             Logger::warn("QueueSubmit v3: depth copy ring fence status failed (" + std::to_string(slotFenceError) + ")");
-            VkResult passthroughResult = logicalDevice->vkd.QueueSubmit(queue, submitCount, pSubmits, fence);
+            VkResult passthroughResult = submitToQueue(logicalDevice, queue, submitCount, pSubmits, fence);
             reportDeviceLostDiagnostics(logicalDevice, queue, "vkQueueSubmit(passthrough-ring-status)", passthroughResult);
             if (passthroughResult == VK_ERROR_DEVICE_LOST)
                 panicLayer(logicalDevice, "Vulkan device lost during QueueSubmit passthrough");
@@ -3297,6 +3453,9 @@ namespace VKIntox
                               + " image=" + std::to_string(pPresentInfo->pImageIndices[i]));
             }
         }
+
+        if (pPresentInfo)
+            beginMouseInputFrame();
 
         // Soft-disable fast path: panicLayer() has flipped this bit. The layer
         // is no longer trusted to touch the GPU, so we pass straight through
@@ -3388,8 +3547,7 @@ namespace VKIntox
                     oi.pSignalSemaphores = &swap->overlaySemaphores[index];
 
                     VkFence overlayFence = passThroughDevice->imguiOverlay->getCommandBufferFence(index);
-                    VkResult vr = passThroughDevice->vkd.QueueSubmit(
-                        passThroughDevice->queue, 1, &oi, overlayFence);
+                    VkResult vr = submitToQueue(passThroughDevice.get(), passThroughDevice->queue, 1, &oi, overlayFence);
                     if (vr != VK_SUCCESS)
                     {
                         Logger::err("Toast-only overlay submit failed: " + std::to_string(vr));
@@ -4173,7 +4331,7 @@ namespace VKIntox
                 recordSubmittedBatch(logicalDevice, "effect", index,
                                      submitInfo.waitSemaphoreCount > 0 ? submitInfo.pWaitSemaphores[0] : VK_NULL_HANDLE,
                                      logicalSwapchain->semaphores[index], effectFence);
-                vr = logicalDevice->vkd.QueueSubmit(logicalDevice->queue, 1, &submitInfo, effectFence);
+                vr = submitToQueue(logicalDevice, logicalDevice->queue, 1, &submitInfo, effectFence);
                 if (vr == VK_SUCCESS && index < logicalSwapchain->effectSubmitFenceUsed.size())
                     logicalSwapchain->effectSubmitFenceUsed[index] = true;
             }
@@ -4241,6 +4399,8 @@ namespace VKIntox
         if (presentResult == VK_ERROR_DEVICE_LOST)
             panicLayer(logicalDevice, "Vulkan device lost during final present");
         
+        const bool hideSuboptimal = presentResult == VK_SUBOPTIMAL_KHR && isTranslationLayerHost();
+
         // OUT_OF_DATE / SUBOPTIMAL: flag the affected swapchains for reset.
         if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR)
         {
@@ -4263,7 +4423,14 @@ namespace VKIntox
             }
             // returning SUCCESS here hid OUT_OF_DATE from the application,
             // which is the standard recreate-now signal; its present path then
-            // waited forever on frames the compositor would never take
+            // waited forever on frames the compositor would never take.
+            // SUBOPTIMAL is different: the swapchain still presents, and
+            // Rosemary's recreate path is the one that starves its drawables.
+            if (hideSuboptimal)
+            {
+                Logger::warn("QueuePresentKHR: reporting SUCCESS for SUBOPTIMAL on a translation-layer host");
+                return VK_SUCCESS;
+            }
             return presentResult;
         }
         
@@ -4280,17 +4447,6 @@ namespace VKIntox
 
         VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkDestroySwapchainKHR " + convertToString(swapchain); });
         auto devIt = deviceMap.find(GetKey(device));
-        if (devIt != deviceMap.end() && devIt->second)
-        {
-            // The app can render on a different queue than the layer's present
-            // queue. A queue-scoped idle is not enough to make swapchain image
-            // views safe to destroy; idle the whole device first.
-            Logger::debug("vkDestroySwapchainKHR: device idle before teardown");
-            auto deviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(
-                devIt->second->vkd.GetDeviceProcAddr(device, "vkDeviceWaitIdle"));
-            if (deviceWaitIdle)
-                deviceWaitIdle(device);
-        }
         bool layerTeardownIdled = true;
         {
             auto it = swapchainMap.find(swapchain);
@@ -4318,7 +4474,8 @@ namespace VKIntox
         if (logicalDevice == nullptr)
             return VK_ERROR_DEVICE_LOST;
         VkResult vr;
-        if (!VKIntox::depthCaptureActive() || !pCreateInfo || pCreateInfo->attachmentCount == 0)
+        if (!logicalDevice->effectsEnabled || !VKIntox::depthCaptureActive()
+            || !pCreateInfo || pCreateInfo->attachmentCount == 0)
         {
             vr = logicalDevice->vkd.CreateRenderPass(device, pCreateInfo, pAllocator, pRenderPass);
             if (vr == VK_SUCCESS && pRenderPass)
@@ -4327,7 +4484,7 @@ namespace VKIntox
                 {
                     if (isDepthFormat(pCreateInfo->pAttachments[ai].format))
                     {
-                        renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
+                        logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
                         break;
                     }
                 }
@@ -4353,7 +4510,7 @@ namespace VKIntox
                 {
                     if (isDepthFormat(pCreateInfo->pAttachments[ai].format))
                     {
-                        renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
+                        logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
                         break;
                     }
                 }
@@ -4373,7 +4530,7 @@ namespace VKIntox
             {
                 if (isDepthFormat(createInfo.pAttachments[ai].format))
                 {
-                    renderPassDepthFinalLayouts[*pRenderPass] = createInfo.pAttachments[ai].finalLayout;
+                    logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = createInfo.pAttachments[ai].finalLayout;
                     break;
                 }
             }
@@ -4392,7 +4549,8 @@ namespace VKIntox
         if (logicalDevice == nullptr)
             return VK_ERROR_DEVICE_LOST;
         VkResult vr;
-        if (!VKIntox::depthCaptureActive() || !pCreateInfo || pCreateInfo->attachmentCount == 0)
+        if (!logicalDevice->effectsEnabled || !VKIntox::depthCaptureActive()
+            || !pCreateInfo || pCreateInfo->attachmentCount == 0)
         {
             vr = logicalDevice->vkd.CreateRenderPass2(device, pCreateInfo, pAllocator, pRenderPass);
             if (vr == VK_SUCCESS && pRenderPass)
@@ -4401,7 +4559,7 @@ namespace VKIntox
                 {
                     if (isDepthFormat(pCreateInfo->pAttachments[ai].format))
                     {
-                        renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
+                        logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
                         break;
                     }
                 }
@@ -4427,7 +4585,7 @@ namespace VKIntox
                 {
                     if (isDepthFormat(pCreateInfo->pAttachments[ai].format))
                     {
-                        renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
+                        logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
                         break;
                     }
                 }
@@ -4447,7 +4605,7 @@ namespace VKIntox
             {
                 if (isDepthFormat(createInfo.pAttachments[ai].format))
                 {
-                    renderPassDepthFinalLayouts[*pRenderPass] = createInfo.pAttachments[ai].finalLayout;
+                    logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = createInfo.pAttachments[ai].finalLayout;
                     break;
                 }
             }
@@ -4466,7 +4624,8 @@ namespace VKIntox
         if (logicalDevice == nullptr)
             return VK_ERROR_DEVICE_LOST;
         VkResult vr;
-        if (!VKIntox::depthCaptureActive() || !pCreateInfo || pCreateInfo->attachmentCount == 0)
+        if (!logicalDevice->effectsEnabled || !VKIntox::depthCaptureActive()
+            || !pCreateInfo || pCreateInfo->attachmentCount == 0)
         {
             vr = logicalDevice->vkd.CreateRenderPass2KHR(device, pCreateInfo, pAllocator, pRenderPass);
             if (vr == VK_SUCCESS && pRenderPass)
@@ -4475,7 +4634,7 @@ namespace VKIntox
                 {
                     if (isDepthFormat(pCreateInfo->pAttachments[ai].format))
                     {
-                        renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
+                        logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
                         break;
                     }
                 }
@@ -4501,7 +4660,7 @@ namespace VKIntox
                 {
                     if (isDepthFormat(pCreateInfo->pAttachments[ai].format))
                     {
-                        renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
+                        logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = pCreateInfo->pAttachments[ai].finalLayout;
                         break;
                     }
                 }
@@ -4521,7 +4680,7 @@ namespace VKIntox
             {
                 if (isDepthFormat(createInfo.pAttachments[ai].format))
                 {
-                    renderPassDepthFinalLayouts[*pRenderPass] = createInfo.pAttachments[ai].finalLayout;
+                    logicalDevice->renderPassDepthFinalLayouts[*pRenderPass] = createInfo.pAttachments[ai].finalLayout;
                     break;
                 }
             }
@@ -4533,13 +4692,13 @@ namespace VKIntox
     VKAPI_ATTR void VKAPI_CALL VKIntox_DestroyRenderPass(VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks* pAllocator)
     {
         scoped_lock l(globalLock);
-        renderPassDepthFinalLayouts.erase(renderPass);
         PassLog::renderPassDestroyed(renderPass);
         if (!device)
             return;
         auto devIt = deviceMap.find(GetKey(device));
         if (devIt != deviceMap.end() && devIt->second)
         {
+            devIt->second->renderPassDepthFinalLayouts.erase(renderPass);
             Hud::renderPassDestroyed(devIt->second.get(), renderPass);
             devIt->second->vkd.DestroyRenderPass(device, renderPass, pAllocator);
         }
@@ -4564,6 +4723,8 @@ namespace VKIntox
         LogicalDevice* logicalDevice = deviceMap[GetKey(device)].get();
         if (logicalDevice == nullptr)
             return VK_ERROR_DEVICE_LOST;
+        if (!logicalDevice->effectsEnabled)
+            return logicalDevice->vkd.CreateImage(device, pCreateInfo, pAllocator, pImage);
         if (isDepthFormat(pCreateInfo->format)
             && ((pCreateInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
         {
@@ -4677,6 +4838,8 @@ namespace VKIntox
             return result;
         if (view)
             PassLog::imageViewCreated(*view, pCreateInfo->image);
+        if (!logicalDevice->effectsEnabled)
+            return result;
 
         DepthSnapshotTarget snapshotTarget = selectDepthSnapshotTargetFromImage(logicalDevice, pCreateInfo->image);
         if (snapshotTarget.swapchain != VK_NULL_HANDLE)
@@ -4857,6 +5020,8 @@ namespace VKIntox
             return result;
         if (pFramebuffer)
             PassLog::framebufferCreated(*pFramebuffer, pCreateInfo);
+        if (!logicalDevice->effectsEnabled)
+            return result;
 
         for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++)
         {
@@ -4943,18 +5108,26 @@ namespace VKIntox
             {
                 logicalDevice = devIt->second.get();
                 VkImageLayout rpDepthFinalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-                auto rpLayoutIt = renderPassDepthFinalLayouts.find(pRenderPassBegin->renderPass);
-                if (rpLayoutIt != renderPassDepthFinalLayouts.end())
+                auto rpLayoutIt = logicalDevice->renderPassDepthFinalLayouts.find(pRenderPassBegin->renderPass);
+                if (rpLayoutIt != logicalDevice->renderPassDepthFinalLayouts.end())
                     rpDepthFinalLayout = rpLayoutIt->second;
-                DepthSnapshotTarget snapshotTarget = selectDepthSnapshotTargetFromRenderPassBegin(logicalDevice, pRenderPassBegin);
-                beginTrackedDepthScope(logicalDevice,
-                                       commandBuffer,
-                                       selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
-                                       snapshotTarget,
-                                       rpDepthFinalLayout);
-                PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
-                               pRenderPassBegin->renderArea, snapshotTarget);
-                Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
+                // Secondary instances (webviews, helper renderers) keep their own
+                // render passes and depth images; tracking them here mixes state
+                // into the game's capture and forces depth instrumentation on a
+                // device that never asked for effects.
+                if (logicalDevice->effectsEnabled)
+                {
+                    DepthSnapshotTarget snapshotTarget = selectDepthSnapshotTargetFromRenderPassBegin(logicalDevice, pRenderPassBegin);
+                    beginTrackedDepthScope(logicalDevice,
+                                           commandBuffer,
+                                           selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
+                                           snapshotTarget,
+                                           rpDepthFinalLayout,
+                                           pRenderPassBegin->renderArea);
+                    PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
+                                   pRenderPassBegin->renderArea, snapshotTarget);
+                    Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
+                }
             }
         }
 
@@ -4981,18 +5154,26 @@ namespace VKIntox
             {
                 logicalDevice = devIt->second.get();
                 VkImageLayout rpDepthFinalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-                auto rpLayoutIt = renderPassDepthFinalLayouts.find(pRenderPassBegin->renderPass);
-                if (rpLayoutIt != renderPassDepthFinalLayouts.end())
+                auto rpLayoutIt = logicalDevice->renderPassDepthFinalLayouts.find(pRenderPassBegin->renderPass);
+                if (rpLayoutIt != logicalDevice->renderPassDepthFinalLayouts.end())
                     rpDepthFinalLayout = rpLayoutIt->second;
-                DepthSnapshotTarget snapshotTarget = selectDepthSnapshotTargetFromRenderPassBegin(logicalDevice, pRenderPassBegin);
-                beginTrackedDepthScope(logicalDevice,
-                                       commandBuffer,
-                                       selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
-                                       snapshotTarget,
-                                       rpDepthFinalLayout);
-                PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
-                               pRenderPassBegin->renderArea, snapshotTarget);
-                Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
+                // Secondary instances (webviews, helper renderers) keep their own
+                // render passes and depth images; tracking them here mixes state
+                // into the game's capture and forces depth instrumentation on a
+                // device that never asked for effects.
+                if (logicalDevice->effectsEnabled)
+                {
+                    DepthSnapshotTarget snapshotTarget = selectDepthSnapshotTargetFromRenderPassBegin(logicalDevice, pRenderPassBegin);
+                    beginTrackedDepthScope(logicalDevice,
+                                           commandBuffer,
+                                           selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
+                                           snapshotTarget,
+                                           rpDepthFinalLayout,
+                                           pRenderPassBegin->renderArea);
+                    PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
+                                   pRenderPassBegin->renderArea, snapshotTarget);
+                    Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
+                }
             }
         }
 
@@ -5019,18 +5200,26 @@ namespace VKIntox
             {
                 logicalDevice = devIt->second.get();
                 VkImageLayout rpDepthFinalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-                auto rpLayoutIt = renderPassDepthFinalLayouts.find(pRenderPassBegin->renderPass);
-                if (rpLayoutIt != renderPassDepthFinalLayouts.end())
+                auto rpLayoutIt = logicalDevice->renderPassDepthFinalLayouts.find(pRenderPassBegin->renderPass);
+                if (rpLayoutIt != logicalDevice->renderPassDepthFinalLayouts.end())
                     rpDepthFinalLayout = rpLayoutIt->second;
-                DepthSnapshotTarget snapshotTarget = selectDepthSnapshotTargetFromRenderPassBegin(logicalDevice, pRenderPassBegin);
-                beginTrackedDepthScope(logicalDevice,
-                                       commandBuffer,
-                                       selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
-                                       snapshotTarget,
-                                       rpDepthFinalLayout);
-                PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
-                               pRenderPassBegin->renderArea, snapshotTarget);
-                Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
+                // Secondary instances (webviews, helper renderers) keep their own
+                // render passes and depth images; tracking them here mixes state
+                // into the game's capture and forces depth instrumentation on a
+                // device that never asked for effects.
+                if (logicalDevice->effectsEnabled)
+                {
+                    DepthSnapshotTarget snapshotTarget = selectDepthSnapshotTargetFromRenderPassBegin(logicalDevice, pRenderPassBegin);
+                    beginTrackedDepthScope(logicalDevice,
+                                           commandBuffer,
+                                           selectDepthStateFromRenderPassBegin(logicalDevice, pRenderPassBegin),
+                                           snapshotTarget,
+                                           rpDepthFinalLayout,
+                                           pRenderPassBegin->renderArea);
+                    PassLog::begin(commandBuffer, pRenderPassBegin->renderPass, pRenderPassBegin->framebuffer,
+                                   pRenderPassBegin->renderArea, snapshotTarget);
+                    Hud::beginRenderPass(logicalDevice, commandBuffer, pRenderPassBegin);
+                }
             }
         }
 
@@ -5051,7 +5240,8 @@ namespace VKIntox
                                commandBuffer,
                                selectDepthStateFromRenderingInfo(logicalDevice, pRenderingInfo),
                                snapshotTarget,
-                               depthFinalLayout);
+                               depthFinalLayout,
+                               pRenderingInfo ? pRenderingInfo->renderArea : VkRect2D{});
         PassLog::beginDynamic(commandBuffer, pRenderingInfo, snapshotTarget);
         Hud::beginRendering(logicalDevice, commandBuffer, pRenderingInfo);
     }
@@ -5072,13 +5262,14 @@ namespace VKIntox
             if (devIt != deviceMap.end())
             {
                 logicalDevice = devIt->second.get();
-                seedTrackedDepthScopeFromRenderingInfo(logicalDevice, commandBuffer, pRenderingInfo);
+                if (logicalDevice->effectsEnabled)
+                    seedTrackedDepthScopeFromRenderingInfo(logicalDevice, commandBuffer, pRenderingInfo);
             }
         }
 
         if (logicalDevice)
         {
-            if (pRenderingInfo)
+            if (pRenderingInfo && logicalDevice->effectsEnabled)
             {
                 VkRenderingInfo renderingInfo = *pRenderingInfo;
                 VkRenderingAttachmentInfo depthAttachment = {};
@@ -5128,13 +5319,14 @@ namespace VKIntox
             if (devIt != deviceMap.end())
             {
                 logicalDevice = devIt->second.get();
-                seedTrackedDepthScopeFromRenderingInfo(logicalDevice, commandBuffer, pRenderingInfo);
+                if (logicalDevice->effectsEnabled)
+                    seedTrackedDepthScopeFromRenderingInfo(logicalDevice, commandBuffer, pRenderingInfo);
             }
         }
 
         if (logicalDevice)
         {
-            if (pRenderingInfo)
+            if (pRenderingInfo && logicalDevice->effectsEnabled)
             {
                 VkRenderingInfo renderingInfo = *pRenderingInfo;
                 VkRenderingAttachmentInfo depthAttachment = {};
@@ -5184,6 +5376,12 @@ namespace VKIntox
             auto devIt = deviceMap.find(GetKey(commandBuffer));
             if (devIt != deviceMap.end())
                 logicalDevice = devIt->second.get();
+        }
+
+        if (logicalDevice && !logicalDevice->effectsEnabled)
+        {
+            logicalDevice->vkd.CmdEndRenderPass(commandBuffer);
+            return;
         }
 
         if (logicalDevice)
@@ -5240,6 +5438,12 @@ namespace VKIntox
                 logicalDevice = devIt->second.get();
         }
 
+        if (logicalDevice && !logicalDevice->effectsEnabled)
+        {
+            logicalDevice->vkd.CmdEndRenderPass2(commandBuffer, pSubpassEndInfo);
+            return;
+        }
+
         if (logicalDevice)
         {
             logicalDevice->vkd.CmdEndRenderPass2(commandBuffer, pSubpassEndInfo);
@@ -5290,6 +5494,12 @@ namespace VKIntox
             auto devIt = deviceMap.find(GetKey(commandBuffer));
             if (devIt != deviceMap.end())
                 logicalDevice = devIt->second.get();
+        }
+
+        if (logicalDevice && !logicalDevice->effectsEnabled)
+        {
+            logicalDevice->vkd.CmdEndRenderPass2KHR(commandBuffer, pSubpassEndInfo);
+            return;
         }
 
         if (logicalDevice)
@@ -5344,6 +5554,12 @@ namespace VKIntox
                 logicalDevice = devIt->second.get();
         }
 
+        if (logicalDevice && !logicalDevice->effectsEnabled)
+        {
+            logicalDevice->vkd.CmdEndRendering(commandBuffer);
+            return;
+        }
+
         if (logicalDevice)
         {
             logicalDevice->vkd.CmdEndRendering(commandBuffer);
@@ -5394,6 +5610,12 @@ namespace VKIntox
             auto devIt = deviceMap.find(GetKey(commandBuffer));
             if (devIt != deviceMap.end())
                 logicalDevice = devIt->second.get();
+        }
+
+        if (logicalDevice && !logicalDevice->effectsEnabled)
+        {
+            logicalDevice->vkd.CmdEndRenderingKHR(commandBuffer);
+            return;
         }
 
         if (logicalDevice)
@@ -5893,6 +6115,72 @@ namespace VKIntox
         }
     }
 
+    VKAPI_ATTR void VKAPI_CALL VKIntox_CmdSetViewport(VkCommandBuffer commandBuffer,
+                                                      uint32_t firstViewport,
+                                                      uint32_t viewportCount,
+                                                      const VkViewport* pViewports)
+    {
+        if (!VKIntox::depthCaptureActive())
+        {
+            if (std::shared_ptr<LogicalDevice> logicalDevice = lookupLogicalDeviceFast(GetKey(commandBuffer)))
+                logicalDevice->vkd.CmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+            return;
+        }
+
+        LogicalDevice* logicalDevice = nullptr;
+        {
+            scoped_lock l(globalLock);
+            auto devIt = deviceMap.find(GetKey(commandBuffer));
+            if (devIt != deviceMap.end())
+            {
+                logicalDevice = devIt->second.get();
+                if (firstViewport == 0 && viewportCount > 0 && pViewports)
+                {
+                    auto& drawState = logicalDevice->commandBufferDrawStates[commandBuffer];
+                    drawState.viewport = pViewports[0];
+                    drawState.viewportValid = true;
+                }
+                updateTrackedDepthArea(logicalDevice, commandBuffer);
+            }
+        }
+
+        if (logicalDevice)
+            logicalDevice->vkd.CmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL VKIntox_CmdSetScissor(VkCommandBuffer commandBuffer,
+                                                     uint32_t firstScissor,
+                                                     uint32_t scissorCount,
+                                                     const VkRect2D* pScissors)
+    {
+        if (!VKIntox::depthCaptureActive())
+        {
+            if (std::shared_ptr<LogicalDevice> logicalDevice = lookupLogicalDeviceFast(GetKey(commandBuffer)))
+                logicalDevice->vkd.CmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+            return;
+        }
+
+        LogicalDevice* logicalDevice = nullptr;
+        {
+            scoped_lock l(globalLock);
+            auto devIt = deviceMap.find(GetKey(commandBuffer));
+            if (devIt != deviceMap.end())
+            {
+                logicalDevice = devIt->second.get();
+                if (firstScissor == 0 && scissorCount > 0 && pScissors)
+                {
+                    auto& drawState = logicalDevice->commandBufferDrawStates[commandBuffer];
+                    drawState.scissor = pScissors[0];
+                    drawState.scissorValid = true;
+                }
+                updateTrackedDepthArea(logicalDevice, commandBuffer);
+            }
+        }
+
+        if (logicalDevice)
+            logicalDevice->vkd.CmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+    }
+
     VKAPI_ATTR VkResult VKAPI_CALL VKIntox_BeginCommandBuffer(VkCommandBuffer commandBuffer,
                                                               const VkCommandBufferBeginInfo* pBeginInfo)
     {
@@ -5922,6 +6210,7 @@ namespace VKIntox
         LogicalDevice* logicalDevice = devIt->second.get();
         logicalDevice->commandBufferRecordedDrawCounts[commandBuffer] = 0;
         logicalDevice->commandBufferDepthStates.erase(commandBuffer);
+        logicalDevice->commandBufferDrawStates.erase(commandBuffer);
         logicalDevice->pendingTransferLinkedDepthScopes.erase(commandBuffer);
         PassLog::commandBufferBegan(commandBuffer);
         Hud::commandBufferBegan(commandBuffer);
@@ -5947,6 +6236,7 @@ namespace VKIntox
             {
                 logicalDevice->commandBufferRecordedDrawCounts.erase(pCommandBuffers[i]);
                 logicalDevice->commandBufferDepthStates.erase(pCommandBuffers[i]);
+                logicalDevice->commandBufferDrawStates.erase(pCommandBuffers[i]);
                 logicalDevice->pendingTransferLinkedDepthScopes.erase(pCommandBuffers[i]);
                 PassLog::commandBufferFreed(pCommandBuffers[i]);
                 Hud::commandBufferFreed(pCommandBuffers[i]);
@@ -6052,13 +6342,9 @@ namespace VKIntox
         scoped_lock l(globalLock);
 
         VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkCreateWaylandSurfaceKHR"; });
-        if (primaryInstanceDispatchKey && primaryInstanceDispatchKey == GetKey(instance))
-        {
-            if (pCreateInfo && pCreateInfo->display)
-                setWaylandDisplay(pCreateInfo->display);
-            if (pCreateInfo && pCreateInfo->surface)
-                setWaylandSurface(pCreateInfo->surface);
-        }
+        if (primaryInstanceDispatchKey && primaryInstanceDispatchKey == GetKey(instance)
+            && pCreateInfo && pCreateInfo->display)
+            setWaylandDisplay(pCreateInfo->display);
 
         // Forward to the real implementation via the next layer
         auto nextFunc = (PFN_vkCreateWaylandSurfaceKHR)
@@ -6067,7 +6353,16 @@ namespace VKIntox
         if (!nextFunc)
             return VK_ERROR_EXTENSION_NOT_PRESENT;
 
-        return nextFunc(instance, pCreateInfo, pAllocator, pSurface);
+        const VkResult result = nextFunc(instance, pCreateInfo, pAllocator, pSurface);
+        if (result == VK_SUCCESS && pSurface && *pSurface != VK_NULL_HANDLE
+            && primaryInstanceDispatchKey && primaryInstanceDispatchKey == GetKey(instance)
+            && pCreateInfo && pCreateInfo->surface)
+        {
+            // Capture only after the handle exists: destroy needs the same key.
+            setWaylandSurface(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(*pSurface)),
+                              pCreateInfo->surface);
+        }
+        return result;
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL VKIntox_CreateXlibSurfaceKHR(
@@ -6079,17 +6374,21 @@ namespace VKIntox
         scoped_lock l(globalLock);
 
         VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkCreateXlibSurfaceKHR"; });
-        if (primaryInstanceDispatchKey && primaryInstanceDispatchKey == GetKey(instance)
-            && pCreateInfo && pCreateInfo->window)
-            setX11Window((unsigned long)pCreateInfo->window);
-
         auto nextFunc = (PFN_vkCreateXlibSurfaceKHR)
             instanceDispatchMap[GetKey(instance)].GetInstanceProcAddr(
                 instanceMap[GetKey(instance)], "vkCreateXlibSurfaceKHR");
         if (!nextFunc)
             return VK_ERROR_EXTENSION_NOT_PRESENT;
 
-        return nextFunc(instance, pCreateInfo, pAllocator, pSurface);
+        const VkResult result = nextFunc(instance, pCreateInfo, pAllocator, pSurface);
+        if (result == VK_SUCCESS && pSurface && *pSurface != VK_NULL_HANDLE
+            && primaryInstanceDispatchKey && primaryInstanceDispatchKey == GetKey(instance)
+            && pCreateInfo && pCreateInfo->window)
+        {
+            setX11Window(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(*pSurface)),
+                         (unsigned long)pCreateInfo->window);
+        }
+        return result;
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL VKIntox_CreateXcbSurfaceKHR(
@@ -6101,17 +6400,48 @@ namespace VKIntox
         scoped_lock l(globalLock);
 
         VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkCreateXcbSurfaceKHR"; });
-        if (primaryInstanceDispatchKey && primaryInstanceDispatchKey == GetKey(instance)
-            && pCreateInfo && pCreateInfo->window)
-            setX11Window((unsigned long)pCreateInfo->window);
-
         auto nextFunc = (PFN_vkCreateXcbSurfaceKHR)
             instanceDispatchMap[GetKey(instance)].GetInstanceProcAddr(
                 instanceMap[GetKey(instance)], "vkCreateXcbSurfaceKHR");
         if (!nextFunc)
             return VK_ERROR_EXTENSION_NOT_PRESENT;
 
-        return nextFunc(instance, pCreateInfo, pAllocator, pSurface);
+        const VkResult result = nextFunc(instance, pCreateInfo, pAllocator, pSurface);
+        if (result == VK_SUCCESS && pSurface && *pSurface != VK_NULL_HANDLE
+            && primaryInstanceDispatchKey && primaryInstanceDispatchKey == GetKey(instance)
+            && pCreateInfo && pCreateInfo->window)
+        {
+            setX11Window(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(*pSurface)),
+                         (unsigned long)pCreateInfo->window);
+        }
+        return result;
+    }
+
+    VKAPI_ATTR void VKAPI_CALL VKIntox_DestroySurfaceKHR(VkInstance instance,
+                                                          VkSurfaceKHR surface,
+                                                          const VkAllocationCallbacks* pAllocator)
+    {
+        scoped_lock l(globalLock);
+
+        VKINTOX_LOG_TRACE([&](std::string& s) { s = "vkDestroySurfaceKHR " + convertToString(surface); });
+        const uint64_t surfaceKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface));
+        clearWaylandSurface(surfaceKey);
+        clearX11Window(surfaceKey);
+
+        auto it = instanceDispatchMap.find(GetKey(instance));
+        if (it == instanceDispatchMap.end())
+            return;
+
+        if (it->second.DestroySurfaceKHR)
+        {
+            it->second.DestroySurfaceKHR(instance, surface, pAllocator);
+            return;
+        }
+
+        auto nextFunc = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
+            it->second.GetInstanceProcAddr(instanceMap[GetKey(instance)], "vkDestroySurfaceKHR"));
+        if (nextFunc)
+            nextFunc(instance, surface, pAllocator);
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -6220,9 +6550,11 @@ extern "C"
     GETPROCADDR(EnumerateInstanceExtensionProperties); \
     GETPROCADDR(CreateInstance); \
     GETPROCADDR(DestroyInstance); \
+    GETPROCADDR(EnumeratePhysicalDevices); \
     GETPROCADDR(CreateWaylandSurfaceKHR); \
     GETPROCADDR(CreateXlibSurfaceKHR); \
     GETPROCADDR(CreateXcbSurfaceKHR); \
+    GETPROCADDR(DestroySurfaceKHR); \
 \
     /* device chain functions we intercept*/ \
     if (!std::strcmp(pName, "vkGetDeviceProcAddr")) \
@@ -6273,6 +6605,8 @@ extern "C"
     GETPROCADDR(CmdDrawIndirectCountKHR); \
     GETPROCADDR(CmdDrawIndexedIndirectCount); \
     GETPROCADDR(CmdDrawIndexedIndirectCountKHR); \
+    GETPROCADDR(CmdSetViewport); \
+    GETPROCADDR(CmdSetScissor); \
 
     VK_SHADE_EXPORT PFN_vkVoidFunction VKAPI_CALL VKIntox_GetDeviceProcAddr(VkDevice device, const char* pName)
     {
